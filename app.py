@@ -1,302 +1,357 @@
-from datetime import datetime, timezone
+"""Constraint Poem & Colour Lab (FGCT6020).
+
+Research question: how reliably can a generative model obey creative
+constraints, and how does temperature / constraint choice change both the
+poem and the colour palette translated from it?
+
+Run:  streamlit run app.py
+"""
+import html
 import io
 import json
 import os
 import time
+from datetime import datetime, timezone
+
+import pandas as pd
+import streamlit as st
 from google import genai
 from google.genai import types
 from PIL import Image, ImageDraw
-import streamlit as st
+
+from analysis import (
+    BASELINE,
+    CONSTRAINTS,
+    FALLBACK_PALETTE,
+    PERSONAS,
+    check_constraint,
+    clean_hex,
+    hex_to_rgb,
+    palette_metrics,
+    parse_model_json,
+    rel_luminance,
+)
 
 st.set_page_config(
-    page_title="Constraint Poem & Colour Moodboard",
-    page_icon="🎨",
-    layout="centered",
+    page_title="Constraint Poem & Colour Lab", page_icon="🎨", layout="centered"
 )
 
 st.markdown(
     """
     <style>
     .poem-card {
-        background-color: #f8f9fb;
-        border-left: 4px solid #4a6fa5;
-        padding: 16px 18px;
-        border-radius: 8px;
-        white-space: pre-wrap;
-        word-wrap: break-word;
-        font-size: 1.05rem;
-        line-height: 1.55;
-        color: #1f2933;
-        margin-bottom: 12px;
+        background-color: #f8f9fb; border-left: 4px solid #4a6fa5;
+        padding: 16px 18px; border-radius: 8px; white-space: pre-wrap;
+        word-wrap: break-word; font-size: 1.05rem; line-height: 1.55;
+        color: #1f2933; margin-bottom: 12px;
     }
     .meta-pill {
-        display: inline-block;
-        background-color: #eef2f7;
-        color: #334e68;
-        padding: 4px 10px;
-        border-radius: 999px;
-        font-size: 0.82rem;
-        margin-right: 6px;
-        margin-bottom: 6px;
+        display: inline-block; background-color: #eef2f7; color: #334e68;
+        padding: 4px 10px; border-radius: 999px; font-size: 0.82rem;
+        margin-right: 6px; margin-bottom: 6px;
     }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-st.title("🎨 Constraint Poem & Colour Moodboard")
-st.caption(
-    "FGCT6020 | Creative constraints, prompt steering, and cross-modal"
-    " translation with AI"
+st.title("🎨 Constraint Poem & Colour Lab")
+st.caption("FGCT6020 | Creative constraints, prompt steering and cross-modal translation with AI")
+
+# ------------------------------------------------------------------ setup
+MODELS = [
+    m.strip()
+    for m in os.environ.get("GEMINI_MODELS", "gemini-3.5-flash-lite,gemini-3.5-flash").split(",")
+    if m.strip()
+]
+MAX_LAB_CALLS = 60  # protects quota and limits energy use
+
+SYSTEM_PROMPT = (
+    "You are an experimental creative writing and colour assistant. "
+    "Follow the creative constraint and persona exactly. "
+    "If the constraint is a haiku, write exactly 3 lines; otherwise write 3 to 6 lines. "
+    "Return ONLY valid JSON with these exact keys: "
+    '"poem" (string, lines separated by newline characters), '
+    '"palette" (list of exactly 4 hex colour strings like "#2B3A42"), '
+    '"rationale" (1-2 sentences linking the constraint, voice and colours to the input).'
 )
 
-# --- Load API Key safely from Streamlit Secrets or Environment ---
-api_key = None
-if "GEMINI_API_KEY" in st.secrets:
-  api_key = st.secrets["GEMINI_API_KEY"]
-elif os.environ.get("GEMINI_API_KEY"):
-  api_key = os.environ.get("GEMINI_API_KEY")
 
+def load_api_key():
+    try:
+        if "GEMINI_API_KEY" in st.secrets:
+            return st.secrets["GEMINI_API_KEY"]
+    except Exception:  # no secrets file present
+        pass
+    return os.environ.get("GEMINI_API_KEY")
+
+
+api_key = load_api_key()
 if not api_key:
-  st.warning(
-      "Add your `GEMINI_API_KEY` in Streamlit Secrets (or environment"
-      " variables) to run the app."
-  )
-  st.stop()
+    st.warning("Add `GEMINI_API_KEY` to Streamlit Secrets or your environment variables to run the app.")
+    st.stop()
 
 client = genai.Client(api_key=api_key)
 
-# Primary model first, fallback model second for resilience against 503 spikes
-MODELS_TO_TRY = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
+with st.sidebar:
+    st.header("Settings")
+    seed_in = st.number_input("Seed (0 = random)", min_value=0, value=0, step=1)
+    st.caption("Models (primary, fallback): " + ", ".join(MODELS))
+    with st.expander("Ethics & limitations"):
+        st.markdown(
+            "- Your text is sent to Google's Gemini API; do not enter personal data.\n"
+            "- Models see tokens, not letters, so letter-based constraints fail often.\n"
+            "- Poems and colours reflect biases in the training data (e.g. cultural colour associations).\n"
+            "- Syllable counts are a heuristic; checks measure rule-following, not artistic quality.\n"
+            f"- Every call uses energy, so the lab is capped at {MAX_LAB_CALLS} calls."
+        )
 
-# --- Controls ---
+
+# ---------------------------------------------------------------- helpers
+def build_prompt(user_input, persona, constraint):
+    return (
+        f"Input thought: {user_input.strip()}\n"
+        f"Persona: {persona}\n"
+        f"Creative Constraint: {constraint}"
+    )
+
+
+def run_generation(prompt, temp, seed=None):
+    """Call the API with retry/backoff and model fallback."""
+    last_error = None
+    for model in MODELS:
+        for attempt in range(3):
+            try:
+                start = time.perf_counter()
+                response = client.models.generate_content(
+                    model=model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=SYSTEM_PROMPT,
+                        temperature=temp,
+                        response_mime_type="application/json",
+                        seed=seed,
+                    ),
+                )
+                latency = time.perf_counter() - start
+                parsed = parse_model_json(response.text)
+                raw = parsed.get("palette", FALLBACK_PALETTE)
+                if not isinstance(raw, list) or not raw:
+                    raw = FALLBACK_PALETTE
+                palette = [clean_hex(c) for c in raw[:4]]
+                palette += ["#CCCCCC"] * (4 - len(palette))
+                return {
+                    "model_used": model,
+                    "poem": str(parsed.get("poem", "")).strip(),
+                    "palette": palette,
+                    "rationale": str(parsed.get("rationale", "")).strip(),
+                    "latency_s": latency,
+                }
+            except Exception as exc:
+                last_error = exc
+                msg = str(exc)
+                transient = any(k in msg for k in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED"))
+                if transient and attempt < 2:
+                    time.sleep(1.5 * 2**attempt)
+                    continue
+                break
+    raise RuntimeError(f"All attempts failed. Last error: {last_error}")
+
+
+def generate_and_score(user_input, persona, constraint, temp, seed):
+    result = run_generation(build_prompt(user_input, persona, constraint), temp, seed)
+    result["eval"] = check_constraint(constraint, result["poem"])
+    result["metrics"] = palette_metrics(result["palette"])
+    return result
+
+
+def make_palette_image(palette):
+    width, height = 800, 180
+    sw = width // len(palette)
+    img = Image.new("RGB", (width, height), "#FFFFFF")
+    draw = ImageDraw.Draw(img)
+    for i, code in enumerate(palette):
+        draw.rectangle([i * sw, 0, (i + 1) * sw, height], fill=code)
+        label_col = "#000000" if rel_luminance(hex_to_rgb(code)) > 0.179 else "#FFFFFF"
+        draw.text((i * sw + 10, height - 24), code, fill=label_col)
+    return img
+
+
+def render_result(title, res, constraint, key):
+    st.subheader(title)
+    st.caption(f"Model: {res['model_used']} · {res['latency_s']:.1f}s")
+    st.markdown(f'<div class="poem-card">{html.escape(res["poem"])}</div>', unsafe_allow_html=True)
+
+    if constraint != BASELINE:
+        show = st.success if res["eval"]["passed"] else st.warning
+        show(f"Constraint check: {res['eval']['detail']}")
+
+    img = make_palette_image(res["palette"])
+    st.image(img)
+    m = res["metrics"]
+    st.caption(
+        f"Warmth {m['warmth']:.0%} · Brightness {m['brightness']:.2f} · "
+        f"Saturation {m['saturation']:.2f} · Contrast {m['contrast']:.1f}:1"
+    )
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    st.download_button(
+        "Download moodboard PNG", buf.getvalue(),
+        file_name=f"moodboard_{key}.png", mime="image/png", key=f"png_{key}",
+    )
+    if res["rationale"]:
+        st.info(f"**Design rationale:** {res['rationale']}")
+
+
+# ----------------------------------------------------------- shared input
 with st.container(border=True):
-  st.subheader("1. Creative Input & Experiment Settings")
-  user_input = st.text_area(
-      "Mood, memory, or rough thought",
-      value="Waiting for a late train on a rainy Tuesday evening.",
-      height=85,
-  )
-
-  col1, col2 = st.columns(2)
-  with col1:
-    constraint = st.selectbox(
-        "Creative Constraint",
-        [
-            "No constraint (Baseline)",
-            "Lipogram: Do NOT use the letter 'e'",
-            "Haiku (aim for 3 short lines)",
-            "Tautogram: Start as many words as possible with 'S'",
-            "Concrete objects only (avoid emotion words like sad/lonely)",
-        ],
+    st.subheader("1. Creative input")
+    user_input = st.text_area(
+        "Mood, memory or rough thought",
+        value="Waiting for a late train on a rainy Tuesday evening.",
+        height=85,
     )
-  with col2:
-    persona = st.selectbox(
-        "Creative Voice / Persona",
-        [
-            "Neutral literary poet",
-            "Minimalist brutalist architect",
-            "Nostalgic 1970s film director",
-            "Detached scientific observer",
-        ],
+    col1, col2 = st.columns(2)
+    constraint = col1.selectbox("Creative constraint", CONSTRAINTS)
+    persona = col2.selectbox("Creative voice / persona", PERSONAS)
+
+seed_val = int(seed_in) if seed_in else None
+tab_single, tab_lab = st.tabs(["Single run", "Experiment lab"])
+
+# ------------------------------------------------------------- single run
+with tab_single:
+    temperature = st.slider(
+        "Temperature (0.1 = predictable, 1.4 = experimental)", 0.1, 1.4, 0.8, 0.1
+    )
+    compare = st.checkbox(
+        "Also generate a control (same persona, temperature and seed, but no constraint)"
     )
 
-  temperature = st.slider(
-      "Temperature (0.1 = predictable, 1.4 = experimental)",
-      min_value=0.1,
-      max_value=1.4,
-      value=0.8,
-      step=0.1,
-  )
+    if st.button("Generate poem & moodboard", type="primary", key="gen_single"):
+        if not user_input.strip():
+            st.error("Please enter a mood, memory or thought first.")
+        else:
+            with st.spinner("Generating..."):
+                try:
+                    exp = generate_and_score(user_input, persona, constraint, temperature, seed_val)
+                    ctrl = (
+                        generate_and_score(user_input, persona, BASELINE, temperature, seed_val)
+                        if compare and constraint != BASELINE
+                        else None
+                    )
+                    st.session_state["single"] = {
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "input": user_input.strip(),
+                        "constraint": constraint,
+                        "persona": persona,
+                        "temperature": temperature,
+                        "seed": seed_val,
+                        "models": MODELS,
+                        "system_prompt": SYSTEM_PROMPT,
+                        "prompt": build_prompt(user_input, persona, constraint),
+                        "experimental": exp,
+                        "control": ctrl,
+                    }
+                except Exception as e:
+                    st.error(f"Request failed: {e}")
 
-  compare_baseline = st.checkbox(
-      "Also generate an Unconstrained Baseline for side-by-side comparison",
-      value=False,
-  )
+    saved = st.session_state.get("single")
+    if saved:  # persisted, so results survive download-button reruns
+        st.markdown(
+            f'<span class="meta-pill">Constraint: {html.escape(saved["constraint"])}</span>'
+            f'<span class="meta-pill">Persona: {html.escape(saved["persona"])}</span>'
+            f'<span class="meta-pill">Temp: {saved["temperature"]}</span>',
+            unsafe_allow_html=True,
+        )
+        if saved["control"]:
+            t1, t2 = st.tabs(["Experimental", "Control (no constraint)"])
+            with t1:
+                render_result("Experimental output", saved["experimental"], saved["constraint"], "exp")
+            with t2:
+                render_result("Control output", saved["control"], BASELINE, "ctrl")
+        else:
+            render_result("Generated output", saved["experimental"], saved["constraint"], "exp")
 
+        with st.expander("Inspect prompt sent to model"):
+            st.code(f"SYSTEM:\n{saved['system_prompt']}\n\nUSER:\n{saved['prompt']}", language="text")
+        st.download_button(
+            "Download full experiment log (JSON)",
+            json.dumps(saved, indent=2),
+            file_name="experiment_log.json", mime="application/json", key="dl_log",
+        )
 
-def clean_hex(hex_code, fallback="#888888"):
-  s = str(hex_code).strip()
-  if not s.startswith("#"):
-    s = "#" + s
-  try:
-    Image.new("RGB", (10, 10), s)
-    return s
-  except ValueError:
-    return fallback
-
-
-def make_palette_image(hex_codes):
-  """Generates a clean 4-swatch moodboard strip using Pillow."""
-  width, height = 800, 180
-  swatch_w = width // len(hex_codes)
-  img = Image.new("RGB", (width, height), "#FFFFFF")
-  draw = ImageDraw.Draw(img)
-
-  for i, raw_hex in enumerate(hex_codes):
-    col_hex = clean_hex(raw_hex)
-    draw.rectangle(
-        [i * swatch_w, 0, (i + 1) * swatch_w, height], fill=col_hex
+# ---------------------------------------------------------- experiment lab
+with tab_lab:
+    st.caption(
+        "Repeats the same prompt across temperatures and measures how often the "
+        "constraint is obeyed. Each run is one API call."
     )
-  return img
+    temps = st.multiselect("Temperatures to test", [0.2, 0.5, 0.8, 1.1, 1.4], default=[0.2, 0.8, 1.4])
+    runs = st.number_input("Runs per temperature", min_value=1, max_value=10, value=3)
+    control = st.checkbox("Include unconstrained control (same persona)", key="lab_control")
 
+    conditions = [constraint] + ([BASELINE] if control and constraint != BASELINE else [])
+    total = len(temps) * int(runs) * len(conditions)
+    st.caption(f"Total API calls: {total} (max {MAX_LAB_CALLS})")
 
-def run_generation(prompt_text, sys_prompt, temp):
-  last_error = None
+    if st.button("Run experiment", key="run_lab", disabled=(total == 0 or total > MAX_LAB_CALLS)):
+        rows, failures, done = [], 0, 0
+        progress = st.progress(0.0)
+        for cond in conditions:
+            for t in temps:
+                for i in range(int(runs)):
+                    try:
+                        res = generate_and_score(
+                            user_input, persona, cond, t, seed_val + done if seed_val else None
+                        )
+                        m = res["metrics"]
+                        rows.append({
+                            "condition": cond, "temperature": t, "run": i + 1,
+                            "passed": res["eval"]["passed"], "score": res["eval"]["score"],
+                            "detail": res["eval"]["detail"], "model": res["model_used"],
+                            "latency_s": round(res["latency_s"], 2),
+                            "warmth": m["warmth"], "brightness": m["brightness"],
+                            "saturation": m["saturation"], "contrast": m["contrast"],
+                            "poem": res["poem"], "palette": " ".join(res["palette"]),
+                        })
+                    except Exception:
+                        failures += 1
+                    done += 1
+                    progress.progress(done / total)
+                    time.sleep(0.3)  # gentle on rate limits
+        st.session_state["lab"] = {"df": pd.DataFrame(rows), "failures": failures}
 
-  for model_name in MODELS_TO_TRY:
-    for attempt in range(2):
-      try:
-        response = client.models.generate_content(
-            model=model_name,
-            contents=prompt_text,
-            config=types.GenerateContentConfig(
-                system_instruction=sys_prompt,
-                temperature=temp,
-                response_mime_type="application/json",
-            ),
-        )
-        parsed = json.loads(response.text)
-        poem = str(parsed.get("poem", "")).strip()
-        raw_palette = parsed.get(
-            "palette", ["#222222", "#555555", "#888888", "#CCCCCC"]
-        )
-        if not isinstance(raw_palette, list) or len(raw_palette) == 0:
-          raw_palette = ["#222222", "#555555", "#888888", "#CCCCCC"]
-        palette = [clean_hex(c) for c in raw_palette[:4]]
-        while len(palette) < 4:
-          palette.append("#CCCCCC")
-        rationale = str(parsed.get("rationale", "")).strip()
+    lab = st.session_state.get("lab")
+    if lab:
+        if lab["failures"]:
+            st.warning(f"{lab['failures']} call(s) failed and were excluded.")
+        df = lab["df"]
+        if df.empty:
+            st.error("No successful runs.")
+        else:
+            summary = (
+                df.groupby(["condition", "temperature"])
+                .agg(
+                    runs=("run", "count"),
+                    pass_rate=("passed", "mean"),
+                    mean_score=("score", "mean"),
+                    mean_contrast=("contrast", "mean"),
+                    mean_latency_s=("latency_s", "mean"),
+                )
+                .reset_index()
+            )
+            st.subheader("Summary")
+            st.dataframe(summary, hide_index=True)
 
-        return {
-            "model_used": model_name,
-            "poem": poem,
-            "palette": palette,
-            "rationale": rationale,
-        }
-      except Exception as exc:
-        last_error = exc
-        msg = str(exc)
-        if attempt == 0 and ("503" in msg or "UNAVAILABLE" in msg or "429" in msg):
-          time.sleep(1.5)
-          continue
-        break
+            chart = df[df["condition"] != BASELINE].groupby("temperature")["passed"].mean()
+            if not chart.empty:
+                st.caption("Constraint pass rate by temperature")
+                st.bar_chart(chart)
 
-  raise RuntimeError(f"All fallback attempts failed. Last error: {last_error}")
-
-
-def render_result(title, result_data, active_constraint):
-  st.subheader(title)
-  st.caption(f"Generated via `{result_data['model_used']}`")
-
-  safe_poem = (
-      result_data["poem"]
-      .replace("&", "&amp;")
-      .replace("<", "&lt;")
-      .replace(">", "&gt;")
-  )
-  st.markdown(f'<div class="poem-card">{safe_poem}</div>', unsafe_allow_html=True)
-
-  if "letter 'e'" in active_constraint:
-    e_count = result_data["poem"].lower().count("e")
-    if e_count == 0:
-      st.success("Constraint check: 0 occurrences of 'e'.")
-    else:
-      st.warning(
-          f"Constraint slip: found the letter 'e' {e_count} time(s) in the poem."
-      )
-
-  img = make_palette_image(result_data["palette"])
-  st.image(img, use_container_width=True)
-  st.caption("Palette: " + "  •  ".join(result_data["palette"]))
-
-  buf = io.BytesIO()
-  img.save(buf, format="PNG")
-  st.download_button(
-      label=f"Download Moodboard PNG ({title})",
-      data=buf.getvalue(),
-      file_name=f"moodboard_{datetime.now().strftime('%H%M%S')}.png",
-      mime="image/png",
-      key=f"png_{title}_{datetime.now().timestamp()}",
-  )
-
-  if result_data["rationale"]:
-    st.info(f"**Design Rationale:** {result_data['rationale']}")
-
-
-if st.button("Generate Poem & Moodboard", type="primary"):
-  if not user_input.strip():
-    st.error("Please enter a mood, memory, or thought first.")
-    st.stop()
-
-  system_prompt = (
-      "You are an experimental creative writing and visual colour assistant. "
-      "Follow the creative constraint and persona requested. "
-      "Return ONLY valid JSON with these exact keys: "
-      '"poem" (string, 3 to 6 lines), '
-      '"palette" (list of 4 hex colour strings like "#2B3A42"), '
-      '"rationale" (1-2 sentences connecting the constraint, voice, and colours to the input).'
-  )
-
-  exp_prompt = (
-      f"Input thought: {user_input.strip()}\n"
-      f"Persona: {persona}\n"
-      f"Creative Constraint: {constraint}"
-  )
-
-  base_prompt = (
-      f"Input thought: {user_input.strip()}\n"
-      "Persona: Neutral literary poet\n"
-      "Creative Constraint: No constraint (Baseline)"
-  )
-
-  with st.spinner("Generating creative output..."):
-    try:
-      exp_result = run_generation(exp_prompt, system_prompt, temperature)
-      base_result = (
-          run_generation(base_prompt, system_prompt, 0.7)
-          if compare_baseline
-          else None
-      )
-
-      st.markdown(
-          f'<span class="meta-pill">Constraint: {constraint}</span>'
-          f'<span class="meta-pill">Persona: {persona}</span>'
-          f'<span class="meta-pill">Temp: {temperature}</span>',
-          unsafe_allow_html=True,
-      )
-
-      if base_result:
-        tab1, tab2 = st.tabs(
-            ["Experimental Output", "Unconstrained Baseline"]
-        )
-        with tab1:
-          render_result("Experimental Output", exp_result, constraint)
-        with tab2:
-          render_result(
-              "Unconstrained Baseline", base_result, "No constraint (Baseline)"
-          )
-      else:
-        render_result("Generated Output", exp_result, constraint)
-
-      with st.expander("Inspect Prompt Sent to Model"):
-        st.code(f"SYSTEM:\n{system_prompt}\n\nUSER:\n{exp_prompt}", language="text")
-
-      log_bundle = {
-          "timestamp": datetime.now(timezone.utc).isoformat(),
-          "input": user_input.strip(),
-          "constraint": constraint,
-          "persona": persona,
-          "temperature": temperature,
-          "experimental_output": exp_result,
-          "baseline_output": base_result,
-      }
-      st.download_button(
-          label="Download Full Experiment Log (JSON)",
-          data=json.dumps(log_bundle, indent=2),
-          file_name=f"experiment_{datetime.now().strftime('%H%M%S')}.json",
-          mime="application/json",
-      )
-
-    except Exception as e:
-      st.error(f"Request failed: {e}")
+            with st.expander("All runs"):
+                st.dataframe(df)
+            st.download_button(
+                "Download results (CSV)", df.to_csv(index=False),
+                file_name="lab_results.csv", mime="text/csv", key="dl_lab",
+            )

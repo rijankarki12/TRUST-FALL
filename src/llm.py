@@ -15,7 +15,7 @@ def get_api_key():
         return os.getenv("GEMINI_API_KEY")
 
 genai.configure(api_key=get_api_key())
-_model = genai.GenerativeModel("gemini-1.5-flash")
+_model = genai.GenerativeModel("gemini-2.0-flash")
 
 def _extract_json(text: str) -> dict:
     cleaned = re.sub(r"```(?:json)?", "", text).replace("```", "").strip()

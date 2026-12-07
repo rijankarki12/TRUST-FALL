@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 import io
 import json
 import os
+import time
 from google import genai
 from google.genai import types
 from PIL import Image, ImageDraw
@@ -13,7 +14,6 @@ st.set_page_config(
     layout="centered",
 )
 
-# Subtle styling for a cleaner card feel on mobile & desktop
 st.markdown(
     """
     <style>
@@ -66,6 +66,9 @@ if not api_key:
 
 client = genai.Client(api_key=api_key)
 
+# Primary model first, fallback model second for resilience against 503 spikes
+MODELS_TO_TRY = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
+
 # --- Controls ---
 with st.container(border=True):
   st.subheader("1. Creative Input & Experiment Settings")
@@ -108,7 +111,7 @@ with st.container(border=True):
 
   compare_baseline = st.checkbox(
       "Also generate an Unconstrained Baseline for side-by-side comparison",
-      value=True,
+      value=False,
   )
 
 
@@ -139,33 +142,53 @@ def make_palette_image(hex_codes):
 
 
 def run_generation(prompt_text, sys_prompt, temp):
-  response = client.models.generate_content(
-      model="gemini-3.5-flash-lite",
-      contents=prompt_text,
-      config=types.GenerateContentConfig(
-          system_instruction=sys_prompt,
-          temperature=temp,
-          response_mime_type="application/json",
-      ),
-  )
-  parsed = json.loads(response.text)
-  poem = str(parsed.get("poem", "")).strip()
-  raw_palette = parsed.get("palette", ["#222222", "#555555", "#888888", "#CCCCCC"])
-  if not isinstance(raw_palette, list) or len(raw_palette) == 0:
-    raw_palette = ["#222222", "#555555", "#888888", "#CCCCCC"]
-  palette = [clean_hex(c) for c in raw_palette[:4]]
-  while len(palette) < 4:
-    palette.append("#CCCCCC")
-  rationale = str(parsed.get("rationale", "")).strip()
-  return {
-      "poem": poem,
-      "palette": palette,
-      "rationale": rationale,
-  }
+  last_error = None
+
+  for model_name in MODELS_TO_TRY:
+    for attempt in range(2):
+      try:
+        response = client.models.generate_content(
+            model=model_name,
+            contents=prompt_text,
+            config=types.GenerateContentConfig(
+                system_instruction=sys_prompt,
+                temperature=temp,
+                response_mime_type="application/json",
+            ),
+        )
+        parsed = json.loads(response.text)
+        poem = str(parsed.get("poem", "")).strip()
+        raw_palette = parsed.get(
+            "palette", ["#222222", "#555555", "#888888", "#CCCCCC"]
+        )
+        if not isinstance(raw_palette, list) or len(raw_palette) == 0:
+          raw_palette = ["#222222", "#555555", "#888888", "#CCCCCC"]
+        palette = [clean_hex(c) for c in raw_palette[:4]]
+        while len(palette) < 4:
+          palette.append("#CCCCCC")
+        rationale = str(parsed.get("rationale", "")).strip()
+
+        return {
+            "model_used": model_name,
+            "poem": poem,
+            "palette": palette,
+            "rationale": rationale,
+        }
+      except Exception as exc:
+        last_error = exc
+        msg = str(exc)
+        if attempt == 0 and ("503" in msg or "UNAVAILABLE" in msg or "429" in msg):
+          time.sleep(1.5)
+          continue
+        break
+
+  raise RuntimeError(f"All fallback attempts failed. Last error: {last_error}")
 
 
 def render_result(title, result_data, active_constraint):
   st.subheader(title)
+  st.caption(f"Generated via `{result_data['model_used']}`")
+
   safe_poem = (
       result_data["poem"]
       .replace("&", "&amp;")
@@ -276,4 +299,4 @@ if st.button("Generate Poem & Moodboard", type="primary"):
       )
 
     except Exception as e:
-      st.error(f"Request failed (possible free-tier rate limit or parse error): {e}")
+      st.error(f"Request failed: {e}")

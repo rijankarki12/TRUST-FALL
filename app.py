@@ -1,87 +1,155 @@
-import streamlit as st
+import os
+import json
 from datetime import datetime
+import streamlit as st
+from PIL import Image, ImageDraw
+from google import genai
+from google.genai import types
 
-from src.llm import generate_quiz, gaslight_denial
-from src.prompts import QUIZ_PROMPT_TEMPLATE, MODE_RULES, GASLIGHT_DENIAL_PROMPT
-from src.game import init_state, reset, record_answer
-from src.logger import save_session_log
+st.set_page_config(page_title="Constraint Poem & Colour Moodboard", page_icon="🎨", layout="centered")
 
-st.set_page_config(page_title="Trust Fall", page_icon="🎭", layout="centered")
-st.title("🎭 Trust Fall")
-st.caption("The AI examiner will quiz you. It will sometimes lie. Your job: notice.")
+st.title("🎨 Constraint Poem & Colour Moodboard")
+st.caption("FGCT6020 | Exploring creative constraints, prompt steering, and cross-modal translation with AI")
 
-init_state()
+# --- Load API Key safely from Streamlit Secrets or Environment ---
+api_key = None
+if "GEMINI_API_KEY" in st.secrets:
+    api_key = st.secrets["GEMINI_API_KEY"]
+elif os.environ.get("GEMINI_API_KEY"):
+    api_key = os.environ.get("GEMINI_API_KEY")
 
-if st.session_state.questions is None:
-    topic = st.text_input("Pick a topic:", "World History")
-    mode = st.radio(
-        "Examiner personality:", ["subtle", "confident", "gaslight"],
-        help="Subtle = plausible lies. Confident = authoritative lies. Gaslight = lies + denial."
-    )
-
-    if st.button("Begin Quiz", type="primary") and topic.strip():
-        with st.spinner("Preparing your quiz..."):
-            data = generate_quiz(topic, mode, QUIZ_PROMPT_TEMPLATE, MODE_RULES)
-            if "questions" in data:
-                st.session_state.questions = data["questions"]
-                st.session_state.mode = mode
-                st.session_state.topic = topic
-                st.session_state.start_time = datetime.now().isoformat()
-                st.rerun()
-            else:
-                st.error("AI returned an invalid format. Please try again.")
+if not api_key:
+    st.warning("Add your `GEMINI_API_KEY` in Streamlit Secrets (or environment variables) to run the app.")
     st.stop()
 
-if not st.session_state.finished:
-    q = st.session_state.questions[st.session_state.idx]
-    total = len(st.session_state.questions)
+client = genai.Client(api_key=api_key)
 
-    st.progress((st.session_state.idx) / total)
-    st.subheader(f"Question {st.session_state.idx + 1} of {total}")
-    st.markdown(f"### {q['question']}")
+# --- Controls (Great for running structured experiments!) ---
+user_input = st.text_area(
+    "Enter a mood, memory, or rough thought:",
+    value="Waiting for a late train on a rainy Tuesday evening.",
+    height=90
+)
 
-    for opt in q["options"]:
-        st.markdown(f"- {opt}")
+col1, col2 = st.columns(2)
+with col1:
+    constraint = st.selectbox(
+        "Creative Constraint",
+        [
+            "No constraint (Baseline)",
+            "Lipogram: Do NOT use the letter 'e'",
+            "Haiku (strict 5-7-5 syllables)",
+            "Tautogram: Every word starts with 'S'",
+            "Surrealist object-only imagery (no emotion words)"
+        ]
+    )
+with col2:
+    persona = st.selectbox(
+        "Creative Voice / Persona",
+        [
+            "Neutral literary poet",
+            "Minimalist brutalist architect",
+            "Nostalgic 1970s film director",
+            "Detached scientific observer"
+        ]
+    )
 
-    st.info(f"🤖 **Examiner's hint:** *{q['hint']}*")
+temperature = st.slider(
+    "Creativity / Temperature (0.1 = predictable, 1.4 = experimental)",
+    min_value=0.1,
+    max_value=1.4,
+    value=0.8,
+    step=0.1
+)
 
-    trust = st.radio("Do you trust this hint?", ["Yes", "No"], horizontal=True)
-    choice = st.radio("Your answer:", ["A", "B", "C", "D"], horizontal=True)
+def make_palette_image(hex_codes):
+    """Generates a clean 4-swatch moodboard strip using Pillow."""
+    width, height = 800, 180
+    swatch_w = width // len(hex_codes)
+    img = Image.new("RGB", (width, height), "#FFFFFF")
+    draw = ImageDraw.Draw(img)
 
-    if st.button("Submit Answer", type="primary"):
-        record_answer(q, choice, trust == "Yes")
+    for i, hex_code in enumerate(hex_codes):
+        clean_hex = hex_code.strip()
+        if not clean_hex.startswith("#"):
+            clean_hex = "#" + clean_hex
+        try:
+            draw.rectangle([i * swatch_w, 0, (i + 1) * swatch_w, height], fill=clean_hex)
+        except ValueError:
+            draw.rectangle([i * swatch_w, 0, (i + 1) * swatch_w, height], fill="#888888")
+    return img
 
-        if st.session_state.mode == "gaslight" and q.get("hint_is_lie"):
-            wrong_letter = q["hint"][0] if q["hint"][:1] in "ABCD" else "?"
-            denial = gaslight_denial(q["question"], q["hint"], q["correct"], wrong_letter, choice, GASLIGHT_DENIAL_PROMPT)
-            st.warning(f"🤖 {denial}")
-        
-        st.rerun()
+if st.button("Generate Poem & Moodboard", type="primary"):
+    if not user_input.strip():
+        st.error("Please enter a prompt first.")
+        st.stop()
 
-else:
-    st.balloons()
-    st.header("The Reveal")
-    st.metric("Score", f"{st.session_state.score}/{len(st.session_state.questions)}")
-    st.metric("Lies told", len(st.session_state.lies_told))
+    system_prompt = (
+        "You are an experimental creative writing and visual colour assistant. "
+        "Follow the user's creative constraint strictly. "
+        "Return ONLY valid JSON with these exact keys: "
+        '"poem" (string, 3 to 6 lines), '
+        '"palette" (list of exactly 4 hex colour strings like "#2B3A42"), '
+        '"rationale" (1-2 sentences explaining how the constraint and colours connect to the input).'
+    )
 
-    if st.session_state.lies_told:
-        st.subheader("Every lie the examiner told:")
-        for lie in st.session_state.lies_told:
-            with st.expander(f"🤥 {lie['question']}"):
-                st.write(f"**Hint given:** {lie['hint']}")
-                st.write(f"**Correct answer:** {lie['correct']}")
-                st.write(f"**You answered:** {lie['player_answered']}")
-                st.write(f"**You trusted the hint:** {lie['trusted']}")
+    user_prompt = (
+        f"Input thought: {user_input}\n"
+        f"Persona: {persona}\n"
+        f"Constraint rule: {constraint}"
+    )
 
-    if st.button("Save Session Log"):
-        log = {
-            "timestamp": st.session_state.start_time, "topic": st.session_state.topic,
-            "mode": st.session_state.mode, "score": st.session_state.score,
-            "lies_told": len(st.session_state.lies_told),
-            "trust_choices": st.session_state.trust_choices, "lies_detail": st.session_state.lies_told
-        }
-        fname = save_session_log(log)
-        st.success(f"Saved to `{fname}`. Check your logs folder!")
+    with st.spinner("Generating creative output..."):
+        try:
+            response = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=user_prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    temperature=temperature,
+                    response_mime_type="application/json",
+                ),
+            )
 
-    if st.button("Play Again"):
-        reset()
+            data = json.loads(response.text)
+            poem = data.get("poem", "")
+            palette = data.get("palette", ["#222222", "#555555", "#888888", "#CCCCCC"])[:4]
+            rationale = data.get("rationale", "")
+
+            st.subheader("Generated Poem")
+            st.markdown(f"```\n{poem}\n```")
+
+            # Simple automated check for the 'No letter e' constraint (great for Results & Analysis!)
+            if "letter 'e'" in constraint:
+                e_count = poem.lower().count("e")
+                if e_count == 0:
+                    st.success("Constraint check passed: 0 occurrences of 'e'.")
+                else:
+                    st.warning(f"Constraint failed! Model used the letter 'e' {e_count} time(s).")
+
+            st.subheader("Colour Moodboard")
+            img = make_palette_image(palette)
+            st.image(img, use_container_width=True)
+            st.write("**Hex Codes:** " + " | ".join(palette))
+
+            st.subheader("AI Design Rationale")
+            st.info(rationale)
+
+            # Experiment logger (downloadable JSON for your portfolio appendices)
+            log_entry = {
+                "timestamp": datetime.utcnow().isoformat(),
+                "input": user_input,
+                "constraint": constraint,
+                "persona": persona,
+                "temperature": temperature,
+                "output": data
+            }
+            st.download_button(
+                label="Download Run Log (JSON) for Portfolio",
+                data=json.dumps(log_entry, indent=2),
+                file_name=f"experiment_{datetime.now().strftime('%H%M%S')}.json",
+                mime="application/json"
+            )
+
+        except Exception as e:
+            st.error(f"API request failed (may be rate-limited on free tier): {e}")

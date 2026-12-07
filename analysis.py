@@ -23,7 +23,7 @@ PERSONAS = [
 ]
 
 HAIKU_TARGET = [5, 7, 5]
-TAUTOGRAM_THRESHOLD = 0.5  # share of words that must start with 'S'
+TAUTOGRAM_THRESHOLD = 0.8  # share of words that must start with 'S'
 FALLBACK_PALETTE = ["#222222", "#555555", "#888888", "#CCCCCC"]
 
 EMOTION_WORDS = {

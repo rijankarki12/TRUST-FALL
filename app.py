@@ -1,15 +1,20 @@
-import os
 import json
-from datetime import datetime
-import streamlit as st
-from PIL import Image, ImageDraw
+import os
+from datetime import datetime, timezone
 from google import genai
 from google.genai import types
+from PIL import Image, ImageDraw
+import streamlit as st
 
-st.set_page_config(page_title="Constraint Poem & Colour Moodboard", page_icon="🎨", layout="centered")
+st.set_page_config(
+    page_title="Constraint Poem & Colour Moodboard", page_icon="🎨", layout="centered"
+)
 
 st.title("🎨 Constraint Poem & Colour Moodboard")
-st.caption("FGCT6020 | Exploring creative constraints, prompt steering, and cross-modal translation with AI")
+st.caption(
+    "FGCT6020 | Exploring creative constraints, prompt steering, and cross-modal"
+    " translation with AI"
+)
 
 # --- Load API Key safely from Streamlit Secrets or Environment ---
 api_key = None
@@ -19,7 +24,10 @@ elif os.environ.get("GEMINI_API_KEY"):
     api_key = os.environ.get("GEMINI_API_KEY")
 
 if not api_key:
-    st.warning("Add your `GEMINI_API_KEY` in Streamlit Secrets (or environment variables) to run the app.")
+    st.warning(
+        "Add your `GEMINI_API_KEY` in Streamlit Secrets (or environment"
+        " variables) to run the app."
+    )
     st.stop()
 
 client = genai.Client(api_key=api_key)
@@ -28,7 +36,7 @@ client = genai.Client(api_key=api_key)
 user_input = st.text_area(
     "Enter a mood, memory, or rough thought:",
     value="Waiting for a late train on a rainy Tuesday evening.",
-    height=90
+    height=90,
 )
 
 col1, col2 = st.columns(2)
@@ -40,8 +48,8 @@ with col1:
             "Lipogram: Do NOT use the letter 'e'",
             "Haiku (strict 5-7-5 syllables)",
             "Tautogram: Every word starts with 'S'",
-            "Surrealist object-only imagery (no emotion words)"
-        ]
+            "Surrealist object-only imagery (no emotion words)",
+        ],
     )
 with col2:
     persona = st.selectbox(
@@ -50,8 +58,8 @@ with col2:
             "Neutral literary poet",
             "Minimalist brutalist architect",
             "Nostalgic 1970s film director",
-            "Detached scientific observer"
-        ]
+            "Detached scientific observer",
+        ],
     )
 
 temperature = st.slider(
@@ -59,8 +67,9 @@ temperature = st.slider(
     min_value=0.1,
     max_value=1.4,
     value=0.8,
-    step=0.1
+    step=0.1,
 )
+
 
 def make_palette_image(hex_codes):
     """Generates a clean 4-swatch moodboard strip using Pillow."""
@@ -74,10 +83,15 @@ def make_palette_image(hex_codes):
         if not clean_hex.startswith("#"):
             clean_hex = "#" + clean_hex
         try:
-            draw.rectangle([i * swatch_w, 0, (i + 1) * swatch_w, height], fill=clean_hex)
+            draw.rectangle(
+                [i * swatch_w, 0, (i + 1) * swatch_w, height], fill=clean_hex
+            )
         except ValueError:
-            draw.rectangle([i * swatch_w, 0, (i + 1) * swatch_w, height], fill="#888888")
+            draw.rectangle(
+                [i * swatch_w, 0, (i + 1) * swatch_w, height], fill="#888888"
+            )
     return img
+
 
 if st.button("Generate Poem & Moodboard", type="primary"):
     if not user_input.strip():
@@ -85,12 +99,12 @@ if st.button("Generate Poem & Moodboard", type="primary"):
         st.stop()
 
     system_prompt = (
-        "You are an experimental creative writing and visual colour assistant. "
-        "Follow the user's creative constraint strictly. "
-        "Return ONLY valid JSON with these exact keys: "
-        '"poem" (string, 3 to 6 lines), '
-        '"palette" (list of exactly 4 hex colour strings like "#2B3A42"), '
-        '"rationale" (1-2 sentences explaining how the constraint and colours connect to the input).'
+        "You are an experimental creative writing and visual colour assistant."
+        " Follow the user's creative constraint strictly. Return ONLY valid"
+        ' JSON with these exact keys: "poem" (string, 3 to 6 lines),'
+        ' "palette" (list of exactly 4 hex colour strings like "#2B3A42"),'
+        ' "rationale" (1-2 sentences explaining how the constraint and colours'
+        " connect to the input)."
     )
 
     user_prompt = (
@@ -102,7 +116,7 @@ if st.button("Generate Poem & Moodboard", type="primary"):
     with st.spinner("Generating creative output..."):
         try:
             response = client.models.generate_content(
-                model="gemini-2.5-flash",
+                model="gemini-3.5-flash-lite",
                 contents=user_prompt,
                 config=types.GenerateContentConfig(
                     system_instruction=system_prompt,
@@ -113,7 +127,9 @@ if st.button("Generate Poem & Moodboard", type="primary"):
 
             data = json.loads(response.text)
             poem = data.get("poem", "")
-            palette = data.get("palette", ["#222222", "#555555", "#888888", "#CCCCCC"])[:4]
+            palette = data.get(
+                "palette", ["#222222", "#555555", "#888888", "#CCCCCC"]
+            )[:4]
             rationale = data.get("rationale", "")
 
             st.subheader("Generated Poem")
@@ -125,7 +141,10 @@ if st.button("Generate Poem & Moodboard", type="primary"):
                 if e_count == 0:
                     st.success("Constraint check passed: 0 occurrences of 'e'.")
                 else:
-                    st.warning(f"Constraint failed! Model used the letter 'e' {e_count} time(s).")
+                    st.warning(
+                        f"Constraint failed! Model used the letter 'e' {e_count}"
+                        " time(s)."
+                    )
 
             st.subheader("Colour Moodboard")
             img = make_palette_image(palette)
@@ -137,19 +156,21 @@ if st.button("Generate Poem & Moodboard", type="primary"):
 
             # Experiment logger (downloadable JSON for your portfolio appendices)
             log_entry = {
-                "timestamp": datetime.utcnow().isoformat(),
+                "timestamp": datetime.now(timezone.utc).isoformat(),
                 "input": user_input,
                 "constraint": constraint,
                 "persona": persona,
                 "temperature": temperature,
-                "output": data
+                "output": data,
             }
             st.download_button(
                 label="Download Run Log (JSON) for Portfolio",
                 data=json.dumps(log_entry, indent=2),
                 file_name=f"experiment_{datetime.now().strftime('%H%M%S')}.json",
-                mime="application/json"
+                mime="application/json",
             )
 
         except Exception as e:
-            st.error(f"API request failed (may be rate-limited on free tier): {e}")
+            st.error(
+                f"API request failed (may be rate-limited on free tier): {e}"
+            )
